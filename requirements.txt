@@ -1,0 +1,8 @@
+numpy
+pandas
+torch
+requests
+beautifulsoup4
+pillow
+lxml
+faiss-cpu
