@@ -81,9 +81,9 @@ class DanbooruLookupAndDownload:
             "required": {
                 "mode": (["conditioning", "tags_and_images", "hybrid"], {"default": "conditioning"}),
                 "zoom": ("INT", {"default": 512, "min": 64, "max": 8192}),
-                "index_name": (cls._get_index_names(), {"default": cls._get_default_index()}),
             },
             "optional": {
+                "index_name": (cls._get_index_names(), {"default": cls._get_default_index()}),
                 "positive_image": ("IMAGE",),
                 "negative_image": ("IMAGE",),
                 "positive_tags": ("STRING", {"default": "", "multiline": True}),
