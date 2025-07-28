@@ -1,9 +1,18 @@
 import re, io, time, json, numpy as np, torch, requests, bs4 as bs
+from pathlib import Path
 from PIL import Image, ImageFile
+
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 
-def to_tensor(img):
+# ------------------------------------------------------------------ #
+#  Utilities                                                         #
+# ------------------------------------------------------------------ #
+def to_tensor(img: Image.Image):
+    """
+    Convert PIL → (1, H, W, C) torch float32 tensor, values in [0, 1].
+    ComfyUI expects this exact layout.
+    """
     return torch.from_numpy(np.asarray(img, np.float32) / 255.0).unsqueeze(0)
 
 
@@ -13,14 +22,58 @@ def to_tensor(img):
 _HTTP = requests.Session()
 _HTTP.headers.update({"User-Agent": "comfyui_auto_danbooru"})
 
+# ------------------------------------------------------------------ #
+#  Optional CLIP/SigLIP loader (lazy)                                #
+# ------------------------------------------------------------------ #
+_CLIP_MODEL = None
+_CLIP_PREPROCESS = None
+_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _ensure_clip(model_name: str = "ViT-L-14"):
+    """
+    Lazy-load a vision-only CLIP model via open_clip.  Only executed once.
+    Returns (model, preprocess_fn).
+    """
+    global _CLIP_MODEL, _CLIP_PREPROCESS
+    if _CLIP_MODEL is not None:
+        return _CLIP_MODEL, _CLIP_PREPROCESS
+
+    try:
+        import open_clip
+    except ModuleNotFoundError as e:
+        raise RuntimeError(
+            "open_clip is required for real embeddings. "
+            "Install with `pip install open_clip_torch`."
+        ) from e
+
+    _CLIP_MODEL, _, _CLIP_PREPROCESS = open_clip.create_model_and_transforms(
+        model_name, pretrained="openai", device=_DEVICE
+    )
+    _CLIP_MODEL.eval()
+    return _CLIP_MODEL, _CLIP_PREPROCESS
+
+
+def _embed_image_clip(img_tensor: torch.Tensor) -> np.ndarray:
+    """
+    Turn a (1, H, W, C) tensor into a CLIP embedding (numpy float32, shape (1, d)).
+    """
+    model, preprocess = _ensure_clip()
+    # tensor → PIL
+    h, w = img_tensor.shape[1:3]
+    pil_img = Image.fromarray(
+        (img_tensor[0].cpu().numpy() * 255).astype(np.uint8).reshape(h, w, 3)
+    )
+    with torch.no_grad():
+        clip_in = preprocess(pil_img).unsqueeze(0).to(_DEVICE)
+        emb = model.encode_image(clip_in).float()
+        emb = emb / emb.norm(dim=-1, keepdim=True)  # normalize like CLIP indexes
+    return emb.cpu().numpy().astype(np.float32)
+
 
 # ------------------------------------------------------------------ #
-#  Combined Danbooru Lookup & Download Node                         #
+#  Combined Danbooru Lookup & Download Node                          #
 # ------------------------------------------------------------------ #
-import sys
-from pathlib import Path
-sys.path.append(str(Path(__file__).parent.parent / "comfyui-danbooru-lookup" / "modules"))
-
 class DanbooruLookupAndDownload:
     @classmethod
     def INPUT_TYPES(cls):
@@ -43,7 +96,7 @@ class DanbooruLookupAndDownload:
                 "api_username": ("STRING", {"default": ""}),
                 "api_key": ("STRING", {"default": ""}),
                 "hf_token": ("STRING", {"default": ""}),
-            }
+            },
         }
 
     @staticmethod
@@ -53,7 +106,6 @@ class DanbooruLookupAndDownload:
 
     @staticmethod
     def _get_default_index():
-        # TODO: Return the default index name
         return "danbooru-clip-vit-l-14"
 
     RETURN_TYPES = ("IMAGE", "STRING", "STRING", "STRING", "INT", "INT")
@@ -61,63 +113,73 @@ class DanbooruLookupAndDownload:
     FUNCTION = "lookup_and_download"
     CATEGORY = "Danbooru"
 
-    def lookup_and_download(self, mode, zoom, index_name="danbooru-clip-vit-l-14", positive_image=None, negative_image=None, positive_tags="", negative_tags="", positive_conditioning=None, negative_conditioning=None, embedding_model="from_conditioning", selected_ratings="General,Sensitive", n_neighbours=1, api_username="", api_key="", hf_token=""):
-        # --- Load FAISS index and metadata (auto-download if needed) ---
+    # ------------------------------------------------------------------ #
+    #  Main execution                                                    #
+    # ------------------------------------------------------------------ #
+    def lookup_and_download(
+        self,
+        mode,
+        zoom,
+        index_name="danbooru-clip-vit-l-14",
+        positive_image=None,
+        negative_image=None,
+        positive_tags="",
+        negative_tags="",
+        positive_conditioning=None,
+        negative_conditioning=None,
+        embedding_model="from_conditioning",
+        selected_ratings="General,Sensitive",
+        n_neighbours=1,
+        api_username="",
+        api_key="",
+        hf_token="",
+    ):
         import faiss
         import os
-        import numpy as np
-        from pathlib import Path
         import requests
 
-        # Define where indexes are stored
+        # ---------- 1. Make sure index files exist ------------------ #
         index_dir = Path("danbooru_indexes")
         index_dir.mkdir(exist_ok=True)
         index_path = index_dir / f"{index_name}.index"
         meta_path = index_dir / f"{index_name}_meta.npy"
 
-        # Download index and metadata if missing
         if not index_path.exists() or not meta_path.exists():
-            # Example HuggingFace repo and file structure (customize as needed)
             hf_base = f"https://huggingface.co/danbooru-facesearch/{index_name}/resolve/main/"
-            for fname in [f"{index_name}.index", f"{index_name}_meta.npy"]:
-                url = hf_base + fname
+            for fname in (f"{index_name}.index", f"{index_name}_meta.npy"):
                 out_path = index_dir / fname
-                if not out_path.exists():
-                    print(f"[Danbooru] Downloading {fname} from HuggingFace...")
-                    r = requests.get(url)
-                    r.raise_for_status()
-                    with open(out_path, "wb") as f:
-                        f.write(r.content)
+                if out_path.exists():
+                    continue
+                print(f"[Danbooru] Downloading {fname} ...")
+                r = requests.get(hf_base + fname, timeout=60)
+                r.raise_for_status()
+                out_path.write_bytes(r.content)
 
-        # Load FAISS index and metadata
+        # ---------- 2. Load index & meta ---------------------------- #
         index = faiss.read_index(str(index_path))
         meta = np.load(str(meta_path), allow_pickle=True).item()  # dict: id -> info
         id_list = np.array(list(meta.keys()))
-        emb_matrix = np.stack([meta[_id]["embedding"] for _id in id_list])
+        dim = index.d  # embedding dimensionality
 
-        # --- Prepare query embedding(s) ---
-        # For now, only support positive_image as input (expand as needed)
-        if positive_image is not None:
-            # Assume positive_image is a torch tensor (1, H, W, C) or (H, W, C)
-            # TODO: Use the correct embedding model (CLIP/SigLIP/from_conditioning)
-            # For now, use a stub embedding (random vector)
-            query_emb = np.random.randn(1, emb_matrix.shape[1]).astype(np.float32)
+        # ---------- 3. Build query embedding ------------------------ #
+        if positive_image is not None and embedding_model in ("CLIP", "from_conditioning"):
+            try:
+                query_emb = _embed_image_clip(positive_image)
+            except Exception as e:
+                print(f"[Danbooru] CLIP embedding failed: {e}")
+                query_emb = np.random.randn(1, dim).astype(np.float32)
         else:
-            # Fallback: random query
-            query_emb = np.random.randn(1, emb_matrix.shape[1]).astype(np.float32)
+            # Fallback: random (until better support for SigLIP / tags / conditionings)
+            query_emb = np.random.randn(1, dim).astype(np.float32)
 
-        # --- Perform FAISS search ---
+        # ---------- 4. Search FAISS index --------------------------- #
         D, I = index.search(query_emb, n_neighbours)
         top_ids = id_list[I[0]].tolist()
         top_scores = D[0].tolist()
 
-        # --- Download images and collect results ---
-        images = []
-        tags_list = []
-        id_strs = []
-        score_strs = []
-        w_list = []
-        h_list = []
+        # ---------- 5. Download results ----------------------------- #
+        images, tags_list, id_strs, score_strs, w_list, h_list = [], [], [], [], [], []
+
         for idx, top_id in enumerate(top_ids):
             url = f"https://danbooru.donmai.us/posts/{top_id}"
             try:
@@ -125,51 +187,56 @@ class DanbooruLookupAndDownload:
                 img_url = meta_info["file_url"]
                 tag_str = meta_info["tags"]
                 w0, h0 = meta_info["width"], meta_info["height"]
+
                 img_bytes = self._download_with_retry(img_url)
-                image_ = Image.open(io.BytesIO(img_bytes))
+                image_pil = Image.open(io.BytesIO(img_bytes))
+
+                # Resize so that max(w, h) <= zoom
                 longest = max(w0, h0)
                 if longest > zoom:
                     scale = zoom / float(longest)
                     new_size = (int(w0 * scale), int(h0 * scale))
-                    image_ = image_.resize(new_size, Image.LANCZOS)
+                    image_pil = image_pil.resize(new_size, Image.LANCZOS)
                 else:
                     new_size = (w0, h0)
-                image_ = image_.convert("RGB")
+
+                image_pil = image_pil.convert("RGB")
                 w0, h0 = new_size
-            except Exception:
-                image_ = Image.new("RGB", (zoom, zoom), (0, 0, 0))
+            except Exception as e:
+                print(f"[Danbooru] Failed fetching post {top_id}: {e}")
+                image_pil = Image.new("RGB", (zoom, zoom), (0, 0, 0))
                 tag_str = ""
                 w0 = h0 = zoom
-            images.append(to_tensor(image_))
+
+            images.append(to_tensor(image_pil))
             tags_list.append(tag_str)
             id_strs.append(str(top_id))
             score_strs.append(str(top_scores[idx]))
             w_list.append(w0)
             h_list.append(h0)
 
-        # Output as lists (ComfyUI supports list outputs)
         return images, tags_list, id_strs, score_strs, w_list, h_list
 
-    # --------------------------------------------------------------- #
-    #  1) Fast metadata path: JSON API, fallback to old HTML scrape
-    # --------------------------------------------------------------- #
-    def _get_post_meta(self, url):
+    # ------------------------------------------------------------------ #
+    #  Helpers: metadata retrieve & image download                       #
+    # ------------------------------------------------------------------ #
+    def _get_post_meta(self, url: str):
+        # Fast JSON API path
         m = re.search(r"/posts/(\d+)", url)
-        if m:                                        # we have a post ID
+        if m:
             api_url = f"https://danbooru.donmai.us/posts/{m.group(1)}.json"
             try:
                 data = _HTTP.get(api_url, timeout=15).json()
                 return {
-                    "file_url":   data["file_url"],
-                    "width":      data["image_width"],
-                    "height":     data["image_height"],
-                    "tags":       data["tag_string_general"],
+                    "file_url": data["file_url"],
+                    "width": data["image_width"],
+                    "height": data["image_height"],
+                    "tags": data["tag_string_general"],
                 }
             except Exception:
-                # fall back to scraper below
-                pass
+                pass  # fall back to HTML scraper
 
-        # ---- fallback HTML scrape (your original logic, trimmed) ---
+        # HTML fallback (slow but works without API key)
         html = _HTTP.get(url, timeout=30).text
         soup = bs.BeautifulSoup(html, "lxml")
 
@@ -185,7 +252,6 @@ class DanbooruLookupAndDownload:
         if size_li:
             w0, h0 = map(int, re.search(r"(\d+)x(\d+)", size_li.text).groups())
         else:
-            # unknown size, will be read later
             w0 = h0 = 0
 
         ul = soup.find("ul", {"class": "general-tag-list"})
@@ -209,13 +275,14 @@ class DanbooruLookupAndDownload:
             return "https:" + frag
         if frag.startswith("/"):
             from urllib.parse import urljoin
+
             return urljoin(base, frag)
         return frag
 
     # --------------------------------------------------------------- #
-    #  2) Image download with back-off: 3 tries: 0 s, 2 s, 5 s
+    #  Image download with back-off                                   #
     # --------------------------------------------------------------- #
-    def _download_with_retry(self, url):
+    def _download_with_retry(self, url: str) -> bytes:
         delays = (0, 2, 5)
         for idx, wait in enumerate(delays):
             if wait:
